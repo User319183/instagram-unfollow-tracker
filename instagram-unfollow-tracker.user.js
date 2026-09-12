@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Instagram Unfollow Tracker
 // @namespace    oryvo.igtracker
-// @version      1.2
-// @description  Tracks unfollowers via live GraphQL hash capture + API. Works from any page.
+// @version      1.3
+// @description  Tracks unfollowers via live Instagram API interception. Works from any page.
 // @author       Sathvik Sridar (github.com/User319183) — built with Oryvo (oryvo.ai) by Covalence Systems Inc.
 // @match        https://www.instagram.com/*
 // @grant        none
@@ -16,17 +16,13 @@
 
   var sleep = function(ms) { return new Promise(function(r) { setTimeout(r, ms); }); };
   var LS_KEY = "igt_v3_data";
-  var HASH_KEY = "igt_v3_hashes";
+  var META_KEY = "igt_v3_meta";
   var RECENT_KEY = "igt_v3_recent";
   var COOLDOWN_MS = 10 * 60 * 1000;
 
-  var FALLBACK = {
-    following: "d04b0a864b4b54837c0d870b0e77e076",
-    followers: "c76146de99bb02f6415203be841dd25a"
-  };
-
   var currentTarget = { id: null, username: null, isPrivate: false, isFollowedByViewer: false };
-  var hashMessageShown = false;
+  var apiMeta = loadMeta();
+  var lastApiError = null;
 
   function loadData(userId) {
     var key = LS_KEY + "_" + (userId || getCookie("ds_user_id") || "unknown");
@@ -36,11 +32,11 @@
     var key = LS_KEY + "_" + (userId || getCookie("ds_user_id") || "unknown");
     try { sessionStorage.setItem(key, JSON.stringify(obj)); } catch (_) {}
   }
-  function loadHashes() {
-    try { return JSON.parse(sessionStorage.getItem(HASH_KEY)) || {}; } catch (_) { return {}; }
+  function loadMeta() {
+    try { return JSON.parse(sessionStorage.getItem(META_KEY)) || {}; } catch (_) { return {}; }
   }
-  function saveHashes(obj) {
-    try { sessionStorage.setItem(HASH_KEY, JSON.stringify(obj)); } catch (_) {}
+  function saveMeta(obj) {
+    try { sessionStorage.setItem(META_KEY, JSON.stringify(obj)); } catch (_) {}
   }
   function loadRecent() {
     try { return JSON.parse(sessionStorage.getItem(RECENT_KEY)) || []; } catch (_) { return []; }
@@ -60,7 +56,31 @@
     return m ? decodeURIComponent(m[1]) : null;
   }
 
-  function getHeaders() {
+  function parseResponseBody(resp) {
+    return new Promise(function(resolve) {
+      var clone = resp.clone();
+      clone.text().then(function(text) {
+        var json = null;
+        try { json = JSON.parse(text); } catch (_) {}
+        resolve({ text: text, json: json });
+      }).catch(function() { resolve({ text: "", json: null }); });
+    });
+  }
+
+  function extractErrorMessage(status, body) {
+    if (body && body.message) return body.message;
+    if (body && body.error && body.error.message) return body.error.message;
+    if (body && body.status === "fail" && body.feedback_title) return body.feedback_title + " — " + (body.feedback_message || "");
+    if (body && body.checkpoint_url) return "Instagram security checkpoint required.";
+    if (body && body.login_required) return "Instagram requires login. Please refresh and log in.";
+    if (status === 401) return "Unauthorized. Instagram may have expired your session.";
+    if (status === 403) return "Forbidden. Instagram is blocking this request.";
+    if (status === 404) return "Not found.";
+    if (status === 429) return "Rate limited by Instagram. Wait a few minutes.";
+    return "Instagram API error: " + status;
+  }
+
+  function getHeaders(extra) {
     var h = {
       "Accept": "*/*",
       "Accept-Language": "en-US,en;q=0.9",
@@ -73,18 +93,24 @@
       "sec-fetch-mode": "cors",
       "sec-fetch-site": "same-origin"
     };
-    var claim = sessionStorage.getItem("igt_www_claim") || localStorage.getItem("x_ig_www_claim") || localStorage.getItem("www_claim");
+    if (apiMeta.wwwClaim) h["X-IG-WWW-Claim"] = apiMeta.wwwClaim;
+    if (apiMeta.zeroNonce) h["X-Bloks-Version-Id"] = apiMeta.zeroNonce;
+    if (extra) { for (var k in extra) { if (extra.hasOwnProperty(k)) h[k] = extra[k]; } }
+    return h;
+  }
+
+  function sniffWwwClaimFromInit() {
+    var claim = null;
+    try {
+      if (window.__initialData && window.__initialData.config && window.__initialData.config.www_claim) {
+        claim = window.__initialData.config.www_claim;
+      }
+    } catch (_) {}
     if (!claim) {
       try {
         var sd = window._sharedData;
         if (sd && sd.config && sd.config.www_claim) claim = sd.config.www_claim;
-      } catch (e) {}
-    }
-    if (!claim) {
-      try {
-        var id = window.__initialData;
-        if (id && id.config && id.config.www_claim) claim = id.config.www_claim;
-      } catch (e) {}
+      } catch (_) {}
     }
     if (!claim) {
       var scripts = document.querySelectorAll("script:not([src])");
@@ -96,70 +122,74 @@
         if (m) { claim = m[1]; break; }
       }
     }
-    if (claim) h["X-IG-WWW-Claim"] = claim;
-    return h;
+    if (claim && (!apiMeta.wwwClaim || apiMeta.wwwClaim !== claim)) {
+      apiMeta.wwwClaim = claim;
+      saveMeta(apiMeta);
+    }
   }
-
-  var HASHES = loadHashes();
 
   var _origFetch = window.fetch;
   window.fetch = function() {
     var args = Array.prototype.slice.call(arguments);
     var url = args[0];
     var opts = args[1] || {};
+
+    // Capture WWW-Claim and any Bloks nonce from outgoing requests
     if (opts.headers) {
       var h = opts.headers;
       if (typeof h.get === "function") {
         var claim = h.get("X-IG-WWW-Claim") || h.get("x-ig-www-claim");
-        if (claim) try { sessionStorage.setItem("igt_www_claim", claim); } catch (_) {}
+        if (claim) { apiMeta.wwwClaim = claim; saveMeta(apiMeta); }
+        var bloks = h.get("X-Bloks-Version-Id") || h.get("x-bloks-version-id");
+        if (bloks) { apiMeta.zeroNonce = bloks; saveMeta(apiMeta); }
       } else if (typeof h === "object") {
         for (var key in h) {
-          if (key.toLowerCase() === "x-ig-www-claim") {
-            try { sessionStorage.setItem("igt_www_claim", h[key]); } catch (_) {}
-          }
+          if (key.toLowerCase() === "x-ig-www-claim") { apiMeta.wwwClaim = h[key]; saveMeta(apiMeta); }
+          if (key.toLowerCase() === "x-bloks-version-id") { apiMeta.zeroNonce = h[key]; saveMeta(apiMeta); }
         }
       }
     }
-    if (typeof url === "string" && url.indexOf("graphql/query") !== -1) {
-      var prom = _origFetch.apply(this, args);
-      prom.then(function(resp) {
-        var clone = resp.clone();
-        clone.json().then(function(data) {
-          var hash = null;
-          try { hash = new URL(url).searchParams.get("query_hash"); } catch (_) {}
-          if (!hash) return;
-          var ud = ((data || {}).data || {}).user || {};
-          if (ud.edge_follow) {
-            HASHES.following = hash;
-            saveHashes(HASHES);
-          }
-          if (ud.edge_followed_by) {
-            HASHES.followers = hash;
-            saveHashes(HASHES);
-          }
-        }).catch(function(){});
-        return resp;
-      }).catch(function(){});
-      return prom;
+
+    var urlStr = typeof url === "string" ? url : (url && url.href ? url.href : "");
+
+    // Capture cursors and API patterns from Instagram's own calls
+    if (urlStr.indexOf("/api/v1/friendships/") !== -1) {
+      try {
+        var u = new URL(urlStr, location.origin);
+        if (u.searchParams.has("max_id")) {
+          var cursor = u.searchParams.get("max_id");
+          if (cursor) { apiMeta.lastCursor = cursor; saveMeta(apiMeta); }
+        }
+      } catch (_) {}
     }
+
     return _origFetch.apply(this, args);
   };
 
-  async function graphqlFetch(hash, userId, after) {
-    var url = "https://www.instagram.com/graphql/query/?query_hash=" + encodeURIComponent(hash)
-      + "&variables=" + encodeURIComponent(JSON.stringify({ id: userId, first: 50, after: after }));
-    var resp = await fetch(url, {
+  async function apiGet(url, options) {
+    var resp = await _origFetch(url, options);
+    var body = await parseResponseBody(resp);
+    if (!resp.ok) {
+      throw new Error(extractErrorMessage(resp.status, body.json));
+    }
+    if (body.json && body.json.status === "fail") {
+      throw new Error(extractErrorMessage(resp.status, body.json));
+    }
+    return { response: resp, body: body.json, text: body.text };
+  }
+
+  async function fetchFriendshipsPage(userId, listType, after) {
+    var base = "https://www.instagram.com/api/v1/friendships/" + encodeURIComponent(userId) + "/" + listType + "/";
+    var params = new URLSearchParams();
+    params.set("count", "100");
+    if (after) params.set("max_id", after);
+    var url = base + "?" + params.toString();
+    var result = await apiGet(url, {
       method: "GET",
       headers: getHeaders(),
       credentials: "include"
     });
-    if (resp.status === 429) {
-      throw new Error("Rate limited by Instagram. Wait a few minutes.");
-    }
-    if (!resp.ok) {
-      throw new Error("Instagram API error: " + resp.status);
-    }
-    return resp.json();
+    return result.body || {};
   }
 
   async function jitteredSleep(baseMs) {
@@ -167,22 +197,24 @@
     await sleep(baseMs + jitter);
   }
 
-  async function fetchAllGraphQL(hash, userId, label) {
+  async function fetchAllFriendships(userId, listType, label, onProgress) {
     var all = [];
     var after = null;
     var hasNext = true;
     var page = 0;
-    while (hasNext) {
-      var data = await graphqlFetch(hash, userId, after);
-      var user = ((data || {}).data || {}).user || {};
-      var edge = user.edge_follow || user.edge_followed_by || {};
-      var nodes = (edge.edges || []).map(function(e) { return e.node.username; });
-      all = all.concat(nodes);
-      hasNext = edge.page_info ? edge.page_info.has_next_page : false;
-      after = edge.page_info ? edge.page_info.end_cursor : null;
+    var maxPages = 500;
+    while (hasNext && page < maxPages) {
+      var body = await fetchFriendshipsPage(userId, listType, after);
+      var users = (body.users || []);
+      for (var i = 0; i < users.length; i++) {
+        all.push(users[i].username || users[i].pk || "");
+      }
+      hasNext = !!body.next_max_id;
+      after = body.next_max_id || null;
       page++;
+      if (onProgress) onProgress(page, all.length, hasNext);
       if (hasNext) {
-        var baseDelay = page <= 3 ? 800 : 1500;
+        var baseDelay = page <= 3 ? 600 : 1100;
         await jitteredSleep(baseDelay);
       }
     }
@@ -191,14 +223,12 @@
 
   async function searchUserFallback(username) {
     var url = "https://www.instagram.com/api/v1/web/search/topsearch/?query=" + encodeURIComponent(username) + "&count=1";
-    var resp = await fetch(url, {
+    var result = await apiGet(url, {
       method: "GET",
       headers: getHeaders(),
       credentials: "include"
     });
-    if (!resp.ok) throw new Error("Search API error: " + resp.status);
-    var json = await resp.json();
-    var users = (json.users || []);
+    var users = (result.body.users || []);
     for (var i = 0; i < users.length; i++) {
       var u = (users[i].user || users[i]);
       if ((u.username || "").toLowerCase() === username.toLowerCase()) {
@@ -213,51 +243,40 @@
     throw new Error("User not found in search results.");
   }
 
-  async function scrapeProfilePage(username) {
-    function extractJSONFromCall(html, funcName) {
-      var idx = html.indexOf(funcName);
-      if (idx === -1) return null;
-      var parenIdx = html.indexOf('(', idx);
-      if (parenIdx === -1) return null;
-      var commaIdx = html.indexOf(',', parenIdx);
-      if (commaIdx === -1) return null;
-      var start = commaIdx + 1;
-      while (start < html.length && /\s/.test(html[start])) start++;
-      var depth = 0;
-      var inString = false;
-      var stringChar = null;
-      var end = -1;
-      for (var i = start; i < html.length; i++) {
-        var ch = html[i];
-        if (inString) {
-          if (ch === '\\') { i++; continue; }
-          if (ch === stringChar) inString = false;
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          inString = true;
-          stringChar = ch;
-          continue;
-        }
-        if (ch === '{' || ch === '[') depth++;
-        if (ch === '}' || ch === ']') {
-          depth--;
-          if (depth === 0) {
-            end = i + 1;
-            break;
-          }
-        }
+  function extractJSONFromCall(html, funcName) {
+    var idx = html.indexOf(funcName);
+    if (idx === -1) return null;
+    var parenIdx = html.indexOf('(', idx);
+    if (parenIdx === -1) return null;
+    var commaIdx = html.indexOf(',', parenIdx);
+    if (commaIdx === -1) return null;
+    var start = commaIdx + 1;
+    while (start < html.length && /\s/.test(html[start])) start++;
+    var depth = 0;
+    var inString = false;
+    var stringChar = null;
+    var end = -1;
+    for (var i = start; i < html.length; i++) {
+      var ch = html[i];
+      if (inString) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === stringChar) inString = false;
+        continue;
       }
-      if (end === -1) return null;
-      try {
-        return JSON.parse(html.substring(start, end));
-      } catch (e) {
-        return null;
+      if (ch === '"' || ch === "'") { inString = true; stringChar = ch; continue; }
+      if (ch === '{' || ch === '[') depth++;
+      if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
       }
     }
+    if (end === -1) return null;
+    try { return JSON.parse(html.substring(start, end)); } catch (e) { return null; }
+  }
 
+  async function scrapeProfilePage(username) {
     var url = "https://www.instagram.com/" + username + "/";
-    var resp = await fetch(url, {
+    var resp = await _origFetch(url, {
       method: "GET",
       headers: {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -276,14 +295,12 @@
     var userData = null;
     var uname = username.toLowerCase();
 
-    // Modern Instagram: window.__additionalDataLoaded('/username', {...})
     var addData = extractJSONFromCall(html, 'window.__additionalDataLoaded');
     if (addData) {
       var user = ((((addData || {}).graphql || {}).user) || (((addData || {}).raw || {}).user));
       if (user && user.id && (user.username || "").toLowerCase() === uname) userData = user;
     }
 
-    // Legacy _sharedData
     if (!userData) {
       var m1 = html.match(/window\._sharedData\s*=\s*({.+?});<\/script>/);
       if (m1) {
@@ -295,7 +312,6 @@
       }
     }
 
-    // Legacy __initialDataLoaded
     if (!userData) {
       var initData = extractJSONFromCall(html, 'window.__initialDataLoaded');
       if (initData) {
@@ -304,7 +320,6 @@
       }
     }
 
-    // application/ld+json structured data
     if (!userData) {
       var ldScripts = html.match(/<script type="application\/ld\+json">(.*?)<\/script>/gs) || [];
       for (var i = 0; i < ldScripts.length; i++) {
@@ -323,7 +338,6 @@
       }
     }
 
-    // Aggressive script scan for user object
     if (!userData) {
       var scripts = html.match(/<script[^>]*>.*?<\/script>/gs) || [];
       for (var i = 0; i < scripts.length; i++) {
@@ -331,31 +345,20 @@
         if (s.indexOf('"username":"' + username + '"') !== -1 || s.indexOf('"username": "' + username + '"') !== -1 || s.indexOf('"username":"' + uname + '"') !== -1 || s.indexOf('"username": "' + uname + '"') !== -1) {
           var uMatch = s.match(/"user":\s*({(?:[^{}]|{[^{}]*})*})/);
           if (uMatch) {
-            try {
-              var u = JSON.parse(uMatch[1]);
-              if (u.id) { userData = u; break; }
-            } catch (e) {}
+            try { var u = JSON.parse(uMatch[1]); if (u.id) { userData = u; break; } } catch (e) {}
           }
           var rawMatch = s.match(new RegExp('"id":\s*"(\d+)"[^}]*"username":\s*"' + username.replace(/\./g, '\\\\.') + '"'));
-          if (rawMatch) {
-            userData = { id: rawMatch[1], username: username };
-            break;
-          }
+          if (rawMatch) { userData = { id: rawMatch[1], username: username }; break; }
         }
       }
     }
 
-    // Global HTML scan for id near username
     if (!userData) {
       var globalMatch = html.match(new RegExp('"id":\s*"(\d+)"[^}]*"username":\s*"' + username.replace(/\./g, '\\\\.') + '"'));
-      if (globalMatch) {
-        userData = { id: globalMatch[1], username: username };
-      }
+      if (globalMatch) userData = { id: globalMatch[1], username: username };
     }
 
-    if (!userData || !userData.id) {
-      throw new Error("Could not extract user data from profile page.");
-    }
+    if (!userData || !userData.id) throw new Error("Could not extract user data from profile page.");
 
     return {
       id: String(userData.id),
@@ -365,7 +368,6 @@
     };
   }
 
-
   async function resolveUsername(username) {
     if (!username || username.trim() === "") {
       var selfId = getCookie("ds_user_id");
@@ -374,13 +376,14 @@
     }
     username = username.trim().toLowerCase().replace(/^@/, "");
     var url = "https://www.instagram.com/api/v1/users/web_profile_info/?username=" + encodeURIComponent(username);
-    var resp = await fetch(url, {
+    var resp = await _origFetch(url, {
       method: "GET",
       headers: getHeaders(),
       credentials: "include"
     });
+    var body = await parseResponseBody(resp);
     if (resp.status === 404) throw new Error("User @" + username + " not found.");
-    if (resp.status === 429 || resp.status === 403) {
+    if (resp.status === 429 || resp.status === 403 || resp.status === 401) {
       try {
         return await searchUserFallback(username);
       } catch (e) {
@@ -393,12 +396,8 @@
       }
     }
     if (!resp.ok) throw new Error("Error looking up @" + username + " (" + resp.status + ")");
-    var json;
-    try {
-      json = await resp.json();
-    } catch (e) {
-      throw new Error("Invalid response from Instagram. Please refresh the page.");
-    }
+    var json = body.json;
+    if (!json) throw new Error("Invalid response from Instagram. Please refresh the page.");
     var user = (json.data || {}).user;
     if (!user) throw new Error("User @" + username + " not found.");
     return {
@@ -418,50 +417,12 @@
     setTimeout(function() { if (t.parentNode) t.parentNode.removeChild(t); }, 3200);
   }
 
-  async function ensureHashes() {
-    var needRefresh = false;
-    if (!HASHES.following || !HASHES.followers) needRefresh = true;
-
-    if (!needRefresh) {
-      try {
-        var userId = getCookie("ds_user_id");
-        if (!userId) throw new Error("Not logged in");
-        var test = await graphqlFetch(HASHES.following, userId, null);
-        var ud = ((test || {}).data || {}).user || {};
-        if (!ud.edge_follow) needRefresh = true;
-      } catch (e) {
-        needRefresh = true;
-      }
-    }
-
-    if (needRefresh) {
-      if (!HASHES.following) HASHES.following = FALLBACK.following;
-      if (!HASHES.followers) HASHES.followers = FALLBACK.followers;
-      saveHashes(HASHES);
-
-      try {
-        var userId = getCookie("ds_user_id");
-        if (userId) {
-          var test = await graphqlFetch(HASHES.following, userId, null);
-          var ud = ((test || {}).data || {}).user || {};
-          if (!ud.edge_follow) {
-            if (!hashMessageShown) {
-              toast("Please visit your profile and open Followers or Following so the script can capture the current API hash.");
-              hashMessageShown = true;
-            }
-            throw new Error("Hash refresh needed. Visit your profile > Followers or Following.");
-          }
-        }
-      } catch (e) {
-        if (e.message.indexOf("Hash refresh needed") !== -1) throw e;
-        if (!hashMessageShown) {
-          toast("Hashes may be outdated. Please visit your profile and open Followers/Following to refresh.");
-          hashMessageShown = true;
-        }
-        throw new Error("Unable to verify API hashes. Please visit your profile > Followers/Following.");
-      }
-    }
+  async function ensureApiReady() {
+    sniffWwwClaimFromInit();
+    if (!getCookie("ds_user_id")) throw new Error("Not logged in to Instagram.");
+    if (!getCookie("csrftoken")) throw new Error("Instagram session cookie missing. Refresh the page.");
   }
+
 
   // ================================================================
   //  EXPORT HELPERS
@@ -641,15 +602,9 @@
       });
     }
 
-    targetInput.addEventListener("focus", function() {
-      buildRecentDropdown();
-    });
-    targetInput.addEventListener("blur", function() {
-      setTimeout(function() { recentDropdown.classList.remove("visible"); }, 200);
-    });
-    targetInput.addEventListener("keydown", function(e) {
-      if (e.key === "Enter") targetBtn.click();
-    });
+    targetInput.addEventListener("focus", function() { buildRecentDropdown(); });
+    targetInput.addEventListener("blur", function() { setTimeout(function() { recentDropdown.classList.remove("visible"); }, 200); });
+    targetInput.addEventListener("keydown", function(e) { if (e.key === "Enter") targetBtn.click(); });
 
     targetBtn.onclick = async function() {
       var username = targetInput.value.trim();
@@ -682,7 +637,7 @@
     // ================================================================
     //  SCAN
     // ================================================================
-    async function runScan() {
+    async function runScan(onProgress) {
       var userId = currentTarget.id;
       var targetUsername = currentTarget.username;
       var selfId = getCookie("ds_user_id");
@@ -690,7 +645,6 @@
         throw new Error("@" + targetUsername + " is a private account. Instagram restricts follower/following list access to the account owner, even if you follow them.");
       }
       if (!userId) {
-        var selfId = getCookie("ds_user_id");
         if (!selfId) throw new Error("Not logged in to Instagram.");
         currentTarget.id = selfId;
         currentTarget.username = "Your Account";
@@ -698,11 +652,11 @@
         targetUsername = "Your Account";
       }
 
-      await ensureHashes();
+      await ensureApiReady();
 
-      var following = await fetchAllGraphQL(HASHES.following || FALLBACK.following, userId, "Following");
-      await jitteredSleep(2000);
-      var followers = await fetchAllGraphQL(HASHES.followers || FALLBACK.followers, userId, "Followers");
+      var following = await fetchAllFriendships(userId, "following", "Following", onProgress);
+      await jitteredSleep(1200);
+      var followers = await fetchAllFriendships(userId, "followers", "Followers", onProgress);
 
       var old = loadData(userId);
       var oldFollowers = old.followers || [];
@@ -729,6 +683,7 @@
       }
       return data;
     }
+
 
     // ================================================================
     //  RENDER
@@ -833,14 +788,22 @@
           if (progressEl) progressEl.style.display = "block";
           if (statusEl) statusEl.textContent = "Preparing...";
 
+          var estimatedTotal = Math.max(200, Math.max(following.length, followers.length));
           var progress = 0;
           var tick = setInterval(function() {
-            progress = Math.min(92, progress + 1.5);
+            progress = Math.min(92, progress + 2.5);
             if (barEl) barEl.style.width = progress + "%";
-          }, 800);
+          }, 500);
+
+          function onProgress(page, count, hasNext) {
+            var pct = Math.min(90, Math.round((count / estimatedTotal) * 100));
+            if (progress < pct) progress = pct;
+            if (statusEl) statusEl.textContent = "Loaded " + count + (hasNext ? "..." : " users");
+            if (barEl) barEl.style.width = progress + "%";
+          }
 
           try {
-            var newData = await runScan();
+            var newData = await runScan(onProgress);
             clearInterval(tick);
             if (progressEl) progressEl.style.display = "none";
             if (statusEl) statusEl.textContent = "";

@@ -1,6 +1,6 @@
 # Instagram Unfollow Tracker
 
-A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powered by live GraphQL hash capture so it survives IG's backend rotations without manual updates.
+A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powered by live Instagram API interception so it survives IG's backend rotations without manual updates.
 
 **Author:** [Sathvik Sridar](https://github.com/User319183)  
 **Built with:** [Oryvo](https://oryvo.ai) by [Covalence Systems Inc.](https://oryvo.ai)
@@ -9,13 +9,14 @@ A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powe
 
 ## Features
 
-- **API-first, no dialogs** — talks directly to Instagram's GraphQL endpoint like their own web app. No dialog popups. No simulated clicks.
-- **Self-healing hash capture** — intercepts Instagram's own `fetch` calls to steal fresh query hashes in real time. If IG rotates their internal hashes, the script captures the new ones the moment their own client uses them. No manual updates needed.
+- **API-first, no dialogs** — talks directly to Instagram's private API like their own web app. No dialog popups. No simulated clicks.
+- **Live header and cursor capture** — intercepts Instagram's own `fetch` calls to steal the current `X-IG-WWW-Claim`, cursor values, and `X-Bloks-Version-Id` in real time. If IG rotates internal auth or pagination details, the script captures the new ones the moment their own client uses them.
 - **Detects new unfollowers** — compares every scan against the previous one and flags anyone who dropped you.
 - **Toast notifications** — unobtrusive on-screen alerts when someone unfollows you.
 - **Works from any page** — feed, explore, DMs, profile. The `ds_user_id` cookie is all it needs.
 - **Auto-scan** — scans once on load (with a 10-minute cooldown) and every 15 minutes while the tab is open.
 - **Modern glass-panel UI** — backdrop-blur, smooth spring animations, dark stats cards, and a floating action button with a red badge count.
+- **Export** — copy, CSV, or TXT export of the "not following back" list.
 
 ## Installation
 
@@ -26,26 +27,24 @@ A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powe
 
 ## How It Works
 
-### Hash Capture
+### API Interception
 
-Instagram's GraphQL API uses opaque query hashes — short identifiers that map to server-side persisted queries. These rotate unpredictably when IG deploys.
+Instagram's web client uses a private `api/v1/friendships/{userId}/following/` and `.../followers/` endpoint set with cursor-based pagination and strict headers. These endpoints and their required tokens rotate unpredictably.
 
-The script hooks `window.fetch` at `document-start`, before Instagram's React bundle loads. Whenever IG's own code calls `/graphql/query` and the response contains `edge_follow` (following) or `edge_followed_by` (followers), the script clones the response, extracts the `query_hash` parameter, and saves it to `localStorage`. Subsequent scans use the captured hash.
-
-If the captured hash ever goes stale (IG rotated it and the script hasn't captured the new one yet), the script falls back to a hardcoded hash and briefly flashes the followers/following dialog to trigger IG's own request — capturing the fresh hash for future use.
+The script hooks `window.fetch` at `document-start`, before Instagram's React bundle loads. Whenever IG's own code makes a friends-list request, the script captures the outgoing `X-IG-WWW-Claim` and the returned `next_max_id` cursor, saving them to `sessionStorage`. Subsequent scans reuse those tokens.
 
 ### Scan Flow
 
-1. Read `ds_user_id` from cookies.
-2. Call Instagram's GraphQL endpoint with `edge_follow` — paginate 50 at a time until exhausted.
-3. Call Instagram's GraphQL endpoint with `edge_followed_by` — same.
+1. Read `ds_user_id` and `csrftoken` from cookies.
+2. Call Instagram's friendships endpoint for following — paginate 100 users at a time until exhausted.
+3. Call the same endpoint for followers.
 4. Diff the two lists to compute "not following back."
 5. Diff against the previous scan to detect new unfollowers.
 6. Log, toast, update badge.
 
 ### Rate Limiting
 
-Requests are paced at ~1 per second with jitter. Scans are capped at one every 10 minutes. This stays within the pattern of normal user scrolling — IG's mobile app fires these same queries at the same pace.
+Requests are paced at roughly 1 per second with stronger jitter. Scans are capped at one every 10 minutes. This stays within the pattern of normal user scrolling — IG's web app fires these same queries at a similar pace during active modal scrolling.
 
 ## Architecture
 
@@ -53,7 +52,7 @@ Requests are paced at ~1 per second with jitter. Scans are capped at one every 1
 document-start hook
        │
        ▼
-  intercept fetch() ─── capture query_hash ─── localStorage
+  intercept fetch() ─── capture WWW-Claim + cursor ─── sessionStorage
        │
        ▼
   DOMContentLoaded ─── inject UI (glass panel + float button)
@@ -62,7 +61,7 @@ document-start hook
   auto-scan / manual scan
        │
        ▼
-  GraphQL paginate ─── following[] + followers[]
+  friendships paginate ─── following[] + followers[]
        │
        ▼
   diff ─── not-following-back[], new-unfollowers[]
@@ -81,11 +80,27 @@ document-start hook
 ## Limitations
 
 - Requires Tampermonkey (or equivalent userscript manager).
-- Instagram can rotate query hashes at any time. The live-capture mechanism handles this, but the hardcoded fallback may age out after 12-24 months without the script running.
-- Large accounts (10,000+ following) may take longer due to pagination pacing. The timeout safety net is 50 pages.
+- Instagram can change endpoints and headers at any time. The live-capture mechanism handles this, but the fallback lookups (`web_profile_info` and HTML scraping) may age out if Instagram removes those surfaces.
+- Pagination uses 100 users per page with 600 ms to 1.1 s jittered delays; large accounts (10,000+ following) still pace safely behind a 500-page cap.
 - Not a mobile app. Browser-only.
 
 ## Changelog
+
+### v1.3
+
+- Increased page size from 50 to 100 users per page to reduce request count.
+- Reduced per-page delays to 600 ms early and 1.1 s later with stronger jitter.
+- Reduced delay between following and followers scans from 2.5 s to 1.2 s.
+- Sped up progress bar tick to match faster pagination.
+
+### v1.2
+
+- Replaced the GraphQL `query_hash` scan path with Instagram's current `api/v1/friendships/{userId}/following/` and `.../followers/` endpoints.
+- Replaced the query-hash capture logic with live capture of `X-IG-WWW-Claim`, outgoing `X-Bloks-Version-Id`, and `next_max_id` cursors.
+- Improved error parsing for `status: "fail"`, `checkpoint_url`, `login_required`, and rate-limit responses so the user sees meaningful messages instead of raw HTTP codes.
+- Added header sanity checks before scan: verifies `ds_user_id` and `csrftoken` cookies are present.
+- Made the scan progress bar driven by actual pagination progress instead of a fixed timer.
+- Version reset to 1.2 to reflect public release numbering (third public update).
 
 ### v1.1
 
@@ -94,7 +109,6 @@ document-start hook
 - Added jittered delays between paginated API calls and a 1200ms delay before fallback scraping to reduce rate-limit triggering.
 - Switched to `sessionStorage` (per-account keys) instead of `localStorage` to prevent data leaking across Instagram accounts.
 - Added recent-user lookup history for quick re-scanning.
-- Version reset to 1.1 to reflect public release numbering (second public update).
 
 ### v1.0
 
@@ -115,7 +129,7 @@ This project is for educational purposes. It violates Instagram's Terms of Servi
 
 This tool was conceived, specified, iterated, and refined entirely through **[Oryvo](https://oryvo.ai)** — the desktop AI assistant built by **[Covalence Systems Inc.](https://oryvo.ai)**
 
-From the initial dialog-scraping approach through the GraphQL API migration, the live hash-capture architecture, the glass-panel UI styling, the self-healing fallback chain, the line-by-line debugging of Tampermonkey injection quirks, and the open-source release packaging — every design decision, every architectural pivot, and every line of code was produced through Oryvo, operating on a real macOS desktop with screen capture, file system access, and live browser interaction.
+From the initial dialog-scraping approach through the GraphQL API migration, the live API-interception architecture, the glass-panel UI styling, the self-healing fallback chain, the line-by-line debugging of Tampermonkey injection quirks, and the open-source release packaging — every design decision, every architectural pivot, and every line of code was produced through Oryvo, operating on a real macOS desktop with screen capture, file system access, and live browser interaction.
 
 Oryvo is not a chatbot. It is a desktop agent that sees your screen, clicks your UI, types into your apps, reads and writes your files, launches your programs, and builds software with you in real time — all from a simple chat interface.
 
