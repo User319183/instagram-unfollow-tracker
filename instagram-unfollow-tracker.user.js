@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram Unfollow Tracker
 // @namespace    oryvo.igtracker
-// @version      1.3
+// @version      1.4
 // @description  Tracks unfollowers via live Instagram API interception. Works from any page.
 // @author       Sathvik Sridar (github.com/User319183) — built with Oryvo (oryvo.ai) by Covalence Systems Inc.
 // @match        https://www.instagram.com/*
@@ -565,7 +565,7 @@
 
     var panel = document.createElement("div");
     panel.id = "igt-panel";
-    panel.innerHTML = '<div id="igt-panel-header"><h2>Unfollow Tracker</h2><button id="igt-panel-close">&times;</button></div><div id="igt-target-bar"><input id="igt-target-input" type="text" placeholder="username (leave blank for yourself)" autocomplete="off" /><button id="igt-target-btn">Go</button><div id="igt-recent-dropdown"></div></div><div id="igt-target-current"></div><div id="igt-tabs"><button data-tab="overview" class="active">Overview</button><button data-tab="unfollowers">Unfollowers</button><button data-tab="log">Activity</button></div><div id="igt-panel-body"></div>';
+    panel.innerHTML = '<div id="igt-panel-header"><h2>Unfollow Tracker</h2><button id="igt-panel-close">&times;</button></div><div id="igt-target-bar"><input id="igt-target-input" type="text" placeholder="username (leave blank for yourself)" autocomplete="off" /><button id="igt-target-btn">Go</button><div id="igt-recent-dropdown"></div></div><div id="igt-target-current"></div><div id="igt-tabs"><button data-tab="overview" class="active">Overview</button><button data-tab="unfollowers">Unfollowers</button><button data-tab="fans">Fans</button><button data-tab="log">Activity</button></div><div id="igt-panel-body"></div>';
     document.body.appendChild(panel);
 
     var $body = document.getElementById("igt-panel-body");
@@ -672,13 +672,15 @@
         }
       }
 
-      var data = { following: following, followers: followers, priorNotFB: oldNotFB, scannedAt: Date.now(), log: log, targetUsername: targetUsername };
+      var unfollowers = following.filter(function(u) { return followers.indexOf(u) === -1; });
+      var newUnfollowers = unfollowers.filter(function(u) { return oldNotFB.indexOf(u) === -1; });
+      var unfollowedMe = oldFollowers.filter(function(u) { return followers.indexOf(u) === -1; });
+      var data = { following: following, followers: followers, priorNotFB: oldNotFB, oldFollowers: oldFollowers, unfollowers: unfollowers, newUnfollowers: newUnfollowers, unfollowedMe: unfollowedMe, scannedAt: Date.now(), log: log, targetUsername: targetUsername };
       saveData(userId, data);
 
-      var notFB = following.filter(function(u) { return followers.indexOf(u) === -1; });
-      var newUF = notFB.filter(function(u) { return oldNotFB.indexOf(u) === -1; });
-      if (newUF.length && targetUsername === "Your Account") {
-        badge.textContent = newUF.length;
+      var newUnfollowers = data.newUnfollowers || [];
+      if (newUnfollowers.length && targetUsername === "Your Account") {
+        badge.textContent = newUnfollowers.length;
         badge.style.display = "flex";
       }
       return data;
@@ -693,7 +695,10 @@
       var followers = data.followers || [];
       var notFB = following.filter(function(u) { return followers.indexOf(u) === -1; });
       var priorNotFB = data.priorNotFB || [];
-      var newlyUnfollowed = notFB.filter(function(u) { return priorNotFB.indexOf(u) === -1; });
+      var unfollowers = following.filter(function(u) { return followers.indexOf(u) === -1; });
+      var newUnfollowers = unfollowers.filter(function(u) { return priorNotFB.indexOf(u) === -1; });
+      var oldFollowers = data.oldFollowers || [];
+      var unfollowedMe = oldFollowers.filter(function(u) { return followers.indexOf(u) === -1; });
       var log = data.log || [];
       var targetUsername = data.targetUsername || currentTarget.username || "Your Account";
 
@@ -702,32 +707,50 @@
         html += '<div class="igt-stat-row">';
         html += '<div class="igt-stat"><div class="igt-stat-val">' + following.length + '</div><div class="igt-stat-lbl">Following</div></div>';
         html += '<div class="igt-stat"><div class="igt-stat-val">' + followers.length + '</div><div class="igt-stat-lbl">Followers</div></div>';
-        html += '<div class="igt-stat"><div class="igt-stat-val">' + notFB.length + '</div><div class="igt-stat-lbl">Not Back</div></div>';
+        html += '<div class="igt-stat"><div class="igt-stat-val">' + notFB.length + '</div><div class="igt-stat-lbl">Unfollowers</div></div>';
         html += '</div>';
         html += '<div style="font-size:11px;color:#888;text-align:center;margin-bottom:10px;">@' + targetUsername + " — Last scan: " + (data.scannedAt ? new Date(data.scannedAt).toLocaleString() : "never") + '</div>';
-        if (newlyUnfollowed.length) {
+        if (newUnfollowers.length) {
           html += '<div class="igt-section-title">New Unfollowers</div>';
-          for (var n = 0; n < newlyUnfollowed.length; n++) {
-            html += '<div class="igt-user-row"><a href="https://instagram.com/' + newlyUnfollowed[n] + '" target="_blank">@' + newlyUnfollowed[n] + '</a><span class="igt-user-tag">NEW</span></div>';
+          for (var n = 0; n < newUnfollowers.length; n++) {
+            html += '<div class="igt-user-row"><a href="https://instagram.com/' + newUnfollowers[n] + '" target="_blank">@' + newUnfollowers[n] + '</a><span class="igt-user-tag">NEW</span></div>';
           }
         }
         html += '<div class="igt-scan-status" id="igt-scan-status"></div>';
         html += '<div class="igt-scan-progress" id="igt-scan-progress" style="display:none"><div class="igt-scan-progress-bar" id="igt-scan-bar"></div></div>';
         html += '<button id="igt-scan-btn">Scan Now</button>';
       } else if (tab === "unfollowers") {
-        if (notFB.length) {
-          html += '<div class="igt-section-title"><span>Don\'t Follow Back (' + notFB.length + ') — @' + targetUsername + '</span></div>';
+        if (unfollowers.length) {
+          html += '<div class="igt-section-title"><span>Unfollowers (' + unfollowers.length + ') — @' + targetUsername + '</span></div>';
           html += '<div class="igt-export-bar">';
           html += '<button class="igt-export-btn" id="igt-copy-unfollowers">Copy List</button>';
           html += '<button class="igt-export-btn" id="igt-csv-unfollowers">Export CSV</button>';
           html += '<button class="igt-export-btn" id="igt-txt-unfollowers">Export TXT</button>';
           html += '</div>';
-          for (var j = 0; j < notFB.length; j++) {
-            var isNew = newlyUnfollowed.indexOf(notFB[j]) >= 0;
-            html += '<div class="igt-user-row"><a href="https://instagram.com/' + notFB[j] + '" target="_blank">@' + notFB[j] + '</a>' + (isNew ? '<span class="igt-user-tag">NEW</span>' : '') + '</div>';
+          for (var j = 0; j < unfollowers.length; j++) {
+            var isNew = newUnfollowers.indexOf(unfollowers[j]) >= 0;
+            html += '<div class="igt-user-row"><a href="https://instagram.com/' + unfollowers[j] + '" target="_blank">@' + unfollowers[j] + '</a>' + (isNew ? '<span class="igt-user-tag">NEW</span>' : '') + '</div>';
           }
         } else {
-          html += '<div class="igt-empty">Everyone follows @' + targetUsername + ' back</div>';
+          html += '<div class="igt-empty">Everyone you follow follows @' + targetUsername + ' back</div>';
+        }
+      } else if (tab === "fans") {
+        var fans = [];
+        for (var fanIdx = 0; fanIdx < followers.length; fanIdx++) {
+          if (following.indexOf(followers[fanIdx]) === -1) fans.push(followers[fanIdx]);
+        }
+        if (fans.length) {
+          html += '<div class="igt-section-title"><span>Fans (' + fans.length + ') — @' + targetUsername + '</span></div>';
+          html += '<div class="igt-export-bar">';
+          html += '<button class="igt-export-btn" id="igt-copy-fans">Copy List</button>';
+          html += '<button class="igt-export-btn" id="igt-csv-fans">Export CSV</button>';
+          html += '<button class="igt-export-btn" id="igt-txt-fans">Export TXT</button>';
+          html += '</div>';
+          for (var j = 0; j < fans.length; j++) {
+            html += '<div class="igt-user-row"><a href="https://instagram.com/' + fans[j] + '" target="_blank">@' + fans[j] + '</a></div>';
+          }
+        } else {
+          html += '<div class="igt-empty">No fans for @' + targetUsername + '</div>';
         }
       } else if (tab === "log") {
         if (log.length) {
@@ -745,7 +768,7 @@
       var copyBtn = $body.querySelector("#igt-copy-unfollowers");
       if (copyBtn) {
         copyBtn.onclick = function() {
-          var text = notFB.map(function(u) { return "@" + u; }).join("\n");
+          var text = unfollowers.map(function(u) { return "@" + u; }).join("\n");
           copyToClipboard(text);
         };
       }
@@ -753,9 +776,9 @@
       if (csvBtn) {
         csvBtn.onclick = function() {
           var csv = "Username,Link,Status\n";
-          for (var i = 0; i < notFB.length; i++) {
-            var isNew = newlyUnfollowed.indexOf(notFB[i]) >= 0;
-            csv += notFB[i] + ",https://instagram.com/" + notFB[i] + "," + (isNew ? "NEW" : "") + "\n";
+          for (var i = 0; i < unfollowers.length; i++) {
+            var isNew = newUnfollowers.indexOf(unfollowers[i]) >= 0;
+            csv += unfollowers[i] + ",https://instagram.com/" + unfollowers[i] + "," + (isNew ? "NEW" : "") + "\n";
           }
           downloadFile(csv, "unfollowers_" + targetUsername + "_" + new Date().toISOString().slice(0,10) + ".csv", "text/csv");
           toast("CSV downloaded");
@@ -764,19 +787,56 @@
       var txtBtn = $body.querySelector("#igt-txt-unfollowers");
       if (txtBtn) {
         txtBtn.onclick = function() {
-          var txt = "Unfollowers for @" + targetUsername + "\n";
+          var txt = "Unfollowers for @" + targetUsername + " (people you follow who don't follow back)\n";
           txt += "Scanned: " + (data.scannedAt ? new Date(data.scannedAt).toLocaleString() : "never") + "\n";
-          txt += "Total: " + notFB.length + "\n\n";
-          for (var i = 0; i < notFB.length; i++) {
-            var isNew = newlyUnfollowed.indexOf(notFB[i]) >= 0;
-            txt += (i + 1) + ". @" + notFB[i] + (isNew ? " [NEW]" : "") + "\n";
+          txt += "Total: " + unfollowers.length + "\n\n";
+          for (var i = 0; i < unfollowers.length; i++) {
+            var isNew = newUnfollowers.indexOf(unfollowers[i]) >= 0;
+            txt += (i + 1) + ". @" + unfollowers[i] + (isNew ? " [NEW]" : "") + "\n";
           }
           downloadFile(txt, "unfollowers_" + targetUsername + "_" + new Date().toISOString().slice(0,10) + ".txt", "text/plain");
           toast("TXT downloaded");
         };
       }
 
-      var sb = $body.querySelector("#igt-scan-btn");
+  
+
+      var fans = [];
+      for (var fanIdx2 = 0; fanIdx2 < followers.length; fanIdx2++) {
+        if (following.indexOf(followers[fanIdx2]) === -1) fans.push(followers[fanIdx2]);
+      }
+      var fansCopyBtn = $body.querySelector("#igt-copy-fans");
+      if (fansCopyBtn) {
+        fansCopyBtn.onclick = function() {
+          var text = fans.map(function(u) { return "@" + u; }).join("\n");
+          copyToClipboard(text);
+        };
+      }
+      var fansCsvBtn = $body.querySelector("#igt-csv-fans");
+      if (fansCsvBtn) {
+        fansCsvBtn.onclick = function() {
+          var csv = "Username,Link\n";
+          for (var i = 0; i < fans.length; i++) {
+            csv += fans[i] + ",https://instagram.com/" + fans[i] + "\n";
+          }
+          downloadFile(csv, "fans_" + targetUsername + "_" + new Date().toISOString().slice(0,10) + ".csv", "text/csv");
+          toast("CSV downloaded");
+        };
+      }
+      var fansTxtBtn = $body.querySelector("#igt-txt-fans");
+      if (fansTxtBtn) {
+        fansTxtBtn.onclick = function() {
+          var txt = "Fans of @" + targetUsername + " (follow you but you don't follow back)\n";
+          txt += "Scanned: " + (data.scannedAt ? new Date(data.scannedAt).toLocaleString() : "never") + "\n";
+          txt += "Total: " + fans.length + "\n\n";
+          for (var i = 0; i < fans.length; i++) {
+            txt += (i + 1) + ". @" + fans[i] + "\n";
+          }
+          downloadFile(txt, "fans_" + targetUsername + "_" + new Date().toISOString().slice(0,10) + ".txt", "text/plain");
+          toast("TXT downloaded");
+        };
+      }
+    var sb = $body.querySelector("#igt-scan-btn");
       if (sb) {
         sb.onclick = async function() {
           sb.disabled = true;
@@ -856,9 +916,9 @@
         var newData = await runScan();
         var notFB = (newData.following || []).filter(function(u) { return (newData.followers || []).indexOf(u) === -1; });
         var oldNotFB = (oldData.following || []).filter(function(u) { return (oldData.followers || []).indexOf(u) === -1; });
-        var newUF = notFB.filter(function(u) { return oldNotFB.indexOf(u) === -1; });
-        if (newUF.length) {
-          badge.textContent = newUF.length;
+        var newUnfollowers = (newData.unfollowers || []).filter(function(u) { return (newData.priorNotFB || []).indexOf(u) === -1; });
+        if (newUnfollowers.length) {
+          badge.textContent = newUnfollowers.length;
           badge.style.display = "flex";
         }
       } catch (_) {}
@@ -870,8 +930,8 @@
       var initial = loadData(selfId);
       if (initial.following && initial.followers) {
         var initNotFB = initial.following.filter(function(u) { return initial.followers.indexOf(u) === -1; });
-        var initNewUF = initNotFB.filter(function(u) { return (initial.priorNotFB || []).indexOf(u) === -1; });
-        if (initNewUF.length) { badge.textContent = initNewUF.length; badge.style.display = "flex"; }
+        var initNewUnfollowers = (initial.unfollowers || []).filter(function(u) { return (initial.priorNotFB || []).indexOf(u) === -1; });
+        if (initNewUnfollowers.length) { badge.textContent = initNewUnfollowers.length; badge.style.display = "flex"; }
       }
     }
 

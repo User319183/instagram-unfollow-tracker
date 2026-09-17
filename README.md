@@ -16,7 +16,7 @@ A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powe
 - **Works from any page** — feed, explore, DMs, profile. The `ds_user_id` cookie is all it needs.
 - **Auto-scan** — scans once on load (with a 10-minute cooldown) and every 15 minutes while the tab is open.
 - **Modern glass-panel UI** — backdrop-blur, smooth spring animations, dark stats cards, and a floating action button with a red badge count.
-- **Export** — copy, CSV, or TXT export of the "not following back" list.
+- **Export** — copy, CSV, or TXT export of unfollowers and fans.
 
 ## Installation
 
@@ -38,9 +38,10 @@ The script hooks `window.fetch` at `document-start`, before Instagram's React bu
 1. Read `ds_user_id` and `csrftoken` from cookies.
 2. Call Instagram's friendships endpoint for following — paginate 100 users at a time until exhausted.
 3. Call the same endpoint for followers.
-4. Diff the two lists to compute "not following back."
-5. Diff against the previous scan to detect new unfollowers.
-6. Log, toast, update badge.
+4. Compute unfollowers — people you follow who don't follow you back.
+5. Compute fans — people who follow you but you don't follow back.
+6. Compare current followers to the previous scan to detect true unfollow events for the Activity log.
+7. Log, toast, update badge.
 
 ### Rate Limiting
 
@@ -64,7 +65,7 @@ document-start hook
   friendships paginate ─── following[] + followers[]
        │
        ▼
-  diff ─── not-following-back[], new-unfollowers[]
+  diff ─── unfollowers[], fans[]
        │
        ▼
   render panel + toast + badge
@@ -85,6 +86,17 @@ document-start hook
 - Not a mobile app. Browser-only.
 
 ## Changelog
+
+### v1.4
+
+- Reworked relationship definitions so each tab has a clear, accurate meaning:
+  - **Unfollowers** — people you follow who don't follow you back.
+  - **Fans** — people who follow you but you don't follow back.
+  - **Overview** — shows total following, total followers, and unfollower count; also highlights new unfollowers since the last scan.
+  - **Activity** — logs true unfollow events (people who used to follow you and stopped) with timestamps.
+- Badge count now reflects new unfollowers (people you follow who don't follow you back and weren't on the prior scan's list).
+- Split the old single "Not Following Back" list into separate **Unfollowers** and **Fans** tabs with independent export buttons.
+- Fixed an issue where the previous tab could appear empty for accounts that follow mostly mutual users.
 
 ### v1.3
 
