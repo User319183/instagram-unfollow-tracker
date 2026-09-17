@@ -641,15 +641,15 @@
       var userId = currentTarget.id;
       var targetUsername = currentTarget.username;
       var selfId = getCookie("ds_user_id");
-      if (currentTarget.isPrivate && currentTarget.id !== selfId) {
-        throw new Error("@" + targetUsername + " is a private account. Instagram restricts follower/following list access to the account owner, even if you follow them.");
-      }
       if (!userId) {
         if (!selfId) throw new Error("Not logged in to Instagram.");
         currentTarget.id = selfId;
         currentTarget.username = "Your Account";
         userId = selfId;
         targetUsername = "Your Account";
+      }
+      if (currentTarget.isPrivate && String(currentTarget.id) !== String(selfId)) {
+        throw new Error("@" + targetUsername + " is a private account. Instagram restricts follower/following list access to the account owner, even if you follow them.");
       }
 
       await ensureApiReady();
@@ -710,6 +710,10 @@
         html += '<div class="igt-stat"><div class="igt-stat-val">' + notFB.length + '</div><div class="igt-stat-lbl">Unfollowers</div></div>';
         html += '</div>';
         html += '<div style="font-size:11px;color:#888;text-align:center;margin-bottom:10px;">@' + targetUsername + " — Last scan: " + (data.scannedAt ? new Date(data.scannedAt).toLocaleString() : "never") + '</div>';
+        var selfId2 = getCookie("ds_user_id");
+        if (targetUsername !== "Your Account" && String(currentTarget.id) !== String(selfId2)) {
+          html += '<div style="font-size:11px;color:#aaa;text-align:center;margin-bottom:10px;">Unfollowers/Fans shown for @' + targetUsername + '</div>';
+        }
         if (newUnfollowers.length) {
           html += '<div class="igt-section-title">New Unfollowers</div>';
           for (var n = 0; n < newUnfollowers.length; n++) {
@@ -913,9 +917,9 @@
       try {
         currentTarget.id = selfId;
         currentTarget.username = "Your Account";
+        currentTarget.isPrivate = false;
+        currentTarget.isFollowedByViewer = true;
         var newData = await runScan();
-        var notFB = (newData.following || []).filter(function(u) { return (newData.followers || []).indexOf(u) === -1; });
-        var oldNotFB = (oldData.following || []).filter(function(u) { return (oldData.followers || []).indexOf(u) === -1; });
         var newUnfollowers = (newData.unfollowers || []).filter(function(u) { return (newData.priorNotFB || []).indexOf(u) === -1; });
         if (newUnfollowers.length) {
           badge.textContent = newUnfollowers.length;
