@@ -1,21 +1,22 @@
 # Instagram Unfollow Tracker
 
-A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powered by live Instagram API interception so it survives IG's backend rotations without manual updates.
+A Tampermonkey userscript that shows who unfollowed you on Instagram, and lets you look up other public accounts too. It talks to Instagram's own web endpoints and watches Instagram's requests so it can keep up when headers and tokens change.
 
-**Author:** [Sathvik Sridar](https://github.com/User319183)  
-**Built with:** [Oryvo](https://oryvo.ai) by [Covalence Systems Inc.](https://oryvo.ai)
+**Author:** [Sathvik Sridar](https://github.com/User319183)
 
 ---
 
 ## Features
 
-- **API-first, no dialogs** — talks directly to Instagram's private API like their own web app. No dialog popups. No simulated clicks.
-- **Live header and cursor capture** — intercepts Instagram's own `fetch` calls to steal the current `X-IG-WWW-Claim`, cursor values, and `X-Bloks-Version-Id` in real time. If IG rotates internal auth or pagination details, the script captures the new ones the moment their own client uses them.
-- **Detects new unfollowers** — compares every scan against the previous one and flags anyone who dropped you.
-- **Toast notifications** — unobtrusive on-screen alerts when someone unfollows you.
-- **Works from any page** — feed, explore, DMs, profile. The `ds_user_id` cookie is all it needs.
-- **Auto-scan** — scans once on load (with a 10-minute cooldown) and every 15 minutes while the tab is open.
-- **Modern glass-panel UI** — backdrop-blur, smooth spring animations, dark stats cards, and a floating action button with a red badge count.
+- **API-first, no dialogs** — talks directly to Instagram's private web endpoints. No popup dialogs, no simulated clicks.
+- **Live header capture** — hooks Instagram's own `fetch` and XHR requests at `document-start` to grab `X-IG-WWW-Claim`, `X-Bloks-Version-Id`, `X-ASBD-ID` and friendship cursors as Instagram uses them. Falls back to sensible defaults if nothing has been captured yet.
+- **Look up other accounts** — enter any public username to see their unfollowers/fans (people they follow who don't follow back, and vice versa). Other people's private accounts usually can't be read because Instagram restricts that to the account owner.
+- **Detects new unfollowers** — compares each scan to the last one and flags new non-follow-backs; the first scan is just a baseline.
+- **Activity log** — records true unfollow events (people who were in the previous followers list and aren't in the new one).
+- **Toast notifications** — on-screen alerts when someone unfollows you (capped at a few toasts per scan).
+- **Works from any page** — feed, explore, DMs, profile. It only needs the `ds_user_id` and `csrftoken` cookies.
+- **Auto-scan** — scans your own account shortly after load and then every 15 minutes while the tab is open (10-minute cooldown between automatic scans).
+- **Dark panel UI** — floating button with badge count, stats cards, tabs for Overview / Unfollowers / Fans / Activity, and a recent-accounts dropdown.
 - **Export** — copy, CSV, or TXT export of unfollowers and fans.
 
 ## Installation
@@ -23,29 +24,42 @@ A Tampermonkey userscript that surfaces who unfollowed you on Instagram — powe
 1. Install **[Tampermonkey](https://www.tampermonkey.net/)** for your browser.
 2. Download [`instagram-unfollow-tracker.user.js`](instagram-unfollow-tracker.user.js).
 3. Drag the file onto any browser tab. Tampermonkey will prompt to install.
-4. Navigate to [instagram.com](https://www.instagram.com). The floating purple button appears in the bottom-right corner.
+4. Navigate to [instagram.com](https://www.instagram.com). The floating button appears in the bottom-right corner.
 
 ## How It Works
 
 ### API Interception
 
-Instagram's web client uses a private `api/v1/friendships/{userId}/following/` and `.../followers/` endpoint set with cursor-based pagination and strict headers. These endpoints and their required tokens rotate unpredictably.
+At `document-start` the script wraps `window.fetch` (and `XMLHttpRequest.open` / `setRequestHeader`) before Instagram's own code loads. Whenever Instagram sends a request with `X-IG-WWW-Claim`, `X-Bloks-Version-Id`, or `X-ASBD-ID`, the script saves those values to `sessionStorage`. It also reads `www_claim` from the initial page data and picks up the `max_id` cursor from friendship URLs. Errors while capturing are ignored so Instagram's requests are never affected.
 
-The script hooks `window.fetch` at `document-start`, before Instagram's React bundle loads. Whenever IG's own code makes a friends-list request, the script captures the outgoing `X-IG-WWW-Claim` and the returned `next_max_id` cursor, saving them to `sessionStorage`. Subsequent scans reuse those tokens.
+### Looking Up Accounts
+
+Looking up a username tries several methods in order, moving on whenever one fails:
+
+1. `/api/v1/fbsearch/account_serp/?query=<username>` (the current web account search)
+2. `/api/v1/users/web_profile_info/?username=<username>`
+3. Fetching the profile page HTML and reading the profile id from Instagram's page props (`page_id: profilePage_<id>` / `PolarisProfilePostsTabRoot` props)
+4. Old topsearch, `?__a=1&__d=dis` profile JSON, usernameinfo, and `/embed/` page scraping fallbacks
+
+A single 404 or empty response is not treated as "user doesn't exist" — the script keeps trying the remaining methods. A profile is only rejected as not found if every method fails.
 
 ### Scan Flow
 
-1. Read `ds_user_id` and `csrftoken` from cookies.
-2. Call Instagram's friendships endpoint for following — paginate 100 users at a time until exhausted.
-3. Call the same endpoint for followers.
-4. Compute unfollowers — people you follow who don't follow you back.
-5. Compute fans — people who follow you but you don't follow back.
-6. Compare current followers to the previous scan to detect true unfollow events for the Activity log.
-7. Log, toast, update badge.
+1. Read `ds_user_id` and `csrftoken` from cookies, and the target's numeric id.
+2. Fetch the target's following list from `/api/v1/friendships/{userId}/following/`.
+3. Fetch the target's followers list from `/api/v1/friendships/{userId}/followers/`.
+   - For your own account, Instagram returns stable opaque cursors, so pages are fetched 100 at a time.
+   - For other accounts, Instagram uses numeric offsets over a ranking that shuffles slightly between requests. To avoid duplicate/skipped users, the script slides an overlapping window forward (half a page at a time) and unions the results.
+4. Compute **Unfollowers** — people the target follows who don't follow them back.
+5. Compute **Fans** — people who follow the target but aren't followed back.
+6. Compare against the previous scan: flag new unfollowers (skipped on the first scan) and log true unfollow events from people who disappeared from the followers list.
+7. Save data under the target's account id, update the badge/toasts, and re-render the panel.
 
 ### Rate Limiting
 
-Requests are paced at roughly 1 per second with stronger jitter. Scans are capped at one every 10 minutes. This stays within the pattern of normal user scrolling — IG's web app fires these same queries at a similar pace during active modal scrolling.
+Requests between pages are delayed with jitter: roughly 600–900 ms for the first few pages and 1.1–1.65 s after that, with a 1.2–1.8 s pause between the following and followers lists. Transient 429/5xx/network failures are retried a couple of times with backoff (honoring `Retry-After` when present). Automatic scans wait for a 10-minute cooldown; manual scans can be started any time but only one scan runs at once.
+
+Scanning other accounts makes more requests than scanning your own because of the overlapping windows, so large accounts can take a while.
 
 ## Architecture
 
@@ -53,39 +67,55 @@ Requests are paced at roughly 1 per second with stronger jitter. Scans are cappe
 document-start hook
        │
        ▼
-  intercept fetch() ─── capture WWW-Claim + cursor ─── sessionStorage
+ wrap fetch + XHR ──── save WWW-Claim / Bloks / ASBD-ID / cursor ──── sessionStorage
        │
        ▼
-  DOMContentLoaded ─── inject UI (glass panel + float button)
+ DOMContentLoaded ──── inject styles, floating button, panel
        │
        ▼
-  auto-scan / manual scan
+ auto-scan (8–12s after load, then every 15m) / manual scan
        │
        ▼
-  friendships paginate ─── following[] + followers[]
+ resolve username ──── account_serp / web_profile_info / profile HTML / fallbacks
        │
        ▼
-  diff ─── unfollowers[], fans[]
+ paginate friendships ──── following[] + followers[]
        │
        ▼
-  render panel + toast + badge
+ diff ──── unfollowers[], fans[], newUnfollowers[], log
+       │
+       ▼
+ render panel + badge + toasts
 ```
 
 ## Security & Privacy
 
-- All data stays in your browser's `sessionStorage` (per-account keys). Nothing is sent anywhere.
+- All data stays in your browser's `sessionStorage`, keyed per account (`igt_v3_data_<userId>`, plus `igt_v3_meta` and `igt_v3_recent`). Nothing is sent to any third party.
 - The script only talks to `instagram.com` — the same domain you're already authenticated to.
-- No credentials are extracted or transmitted. The `ds_user_id` cookie is read in-place and only used for API calls to Instagram.
+- `ds_user_id` and `csrftoken` are read from cookies and used only in requests to Instagram.
 - Open source. Read every line. There is no obfuscation.
 
 ## Limitations
 
-- Requires Tampermonkey (or equivalent userscript manager).
-- Instagram can change endpoints and headers at any time. The live-capture mechanism handles this, but the fallback lookups (`web_profile_info` and HTML scraping) may age out if Instagram removes those surfaces.
-- Pagination uses 100 users per page with 600 ms to 1.1 s jittered delays; large accounts (10,000+ following) still pace safely behind a 500-page cap.
+- Requires Tampermonkey (or an equivalent userscript manager).
+- Instagram changes endpoints, headers, and page HTML regularly. The capture/fallback system handles a lot of it, but lookups or scans can still break when Instagram retires a surface.
+- Private accounts that aren't yours are subject to Instagram's restrictions, so follower/following lists for them may be blocked or fail.
+- Other-account scans use overlapping pagination windows and therefore make more requests and take longer than your own scan. There is a safety cap of 5,000 requests and a 50,000 offset limit.
+- Data is stored in `sessionStorage`, so it is per-tab and disappears when the tab is closed. Auto-scan only runs while an Instagram tab is open.
 - Not a mobile app. Browser-only.
 
 ## Changelog
+
+### v1.5
+
+- Fixed looking up other accounts with a full fallback chain: `/api/v1/fbsearch/account_serp/` → `web_profile_info` → profile page HTML (`page_id: profilePage_<id>` / `PolarisProfilePostsTabRoot` props) → topsearch → profile JSON → `usernameinfo` → `/embed/`. Sends default `X-IG-WWW-Claim`, `X-ASBD-ID`, and `X-Requested-With` headers, validates usernames, and reports clearer errors instead of claiming "not found" on a single failed endpoint.
+- Fixed lookups for usernames containing periods a 404/empty response from `web_profile_info` no longer aborts the lookup.
+- Fixed inaccurate Unfollowers/Fans for other accounts: other users' lists use unstable numeric-offset pagination, which duplicated and skipped entries. Scans of other accounts now slide an overlapping window forward and union/dedupe results. Your own account still uses stable cursors.
+- Live header capture now also inspects `Request`/`Headers` objects and XHR traffic, and capture errors can no longer interfere with Instagram's own `fetch()` calls.
+- Hardened pagination: retries transient 429/5xx responses, guards against repeated cursors, validates response shapes instead of treating a changed API response as an empty list, and aborts instead of saving partial data past the page cap.
+- Fixed scan diffing: first scan is treated as a baseline (doesn't flag everyone as NEW), list comparisons use Sets instead of repeated `indexOf` scans, duplicates are removed, and the activity log is capped at 500 entries.
+- Fixed auto-scan clobbering the account you're currently viewing, added the recurring 15-minute scan, and prevented concurrent scans. Switching accounts or tabs mid-scan no longer leaves the scan button stuck.
+- Recent accounts now remember private/follow state, tabs reset correctly when switching accounts, and all usernames/log messages are HTML-escaped. Toasts stack instead of overlapping, and copy has a clipboard fallback.
 
 ### v1.4
 
@@ -138,15 +168,3 @@ This project is for educational purposes. It violates Instagram's Terms of Servi
 ## Credits
 
 **Author:** [Sathvik Sridar](https://github.com/User319183)
-
-This tool was conceived, specified, iterated, and refined entirely through **[Oryvo](https://oryvo.ai)** — the desktop AI assistant built by **[Covalence Systems Inc.](https://oryvo.ai)**
-
-From the initial dialog-scraping approach through the GraphQL API migration, the live API-interception architecture, the glass-panel UI styling, the self-healing fallback chain, the line-by-line debugging of Tampermonkey injection quirks, and the open-source release packaging — every design decision, every architectural pivot, and every line of code was produced through Oryvo, operating on a real macOS desktop with screen capture, file system access, and live browser interaction.
-
-Oryvo is not a chatbot. It is a desktop agent that sees your screen, clicks your UI, types into your apps, reads and writes your files, launches your programs, and builds software with you in real time — all from a simple chat interface.
-
-If you want to build things like this, get Oryvo at **[oryvo.ai](https://oryvo.ai)**.
-
----
-
-**Built with [Oryvo](https://oryvo.ai) by [Covalence Systems Inc.](https://oryvo.ai)** — *The desktop agent that builds.*
