@@ -485,12 +485,7 @@
                     ? String(offset)
                     : null
                 : after;
-            var body = await fetchFriendshipsPage(
-                userId,
-                listType,
-                cursor,
-                extra,
-            );
+            var body = await fetchFriendshipsPage(userId, listType, cursor, extra);
             var users = body.users || [];
             for (var i = 0; i < users.length; i++) {
                 var u = users[i];
@@ -506,27 +501,21 @@
             }
             var next = body.next_max_id;
             var nextStr = next === null || next === undefined ? "" : String(next);
-            var more =
-                body.has_more === undefined ? !!nextStr : !!body.has_more;
+            var more = body.has_more === undefined ? !!nextStr : !!body.has_more;
             if (numericWindowMode) {
                 if (nextStr && !/^\d+$/.test(nextStr)) {
                     // got a real cursor back instead of a number, just follow it
                     numericWindowMode = false;
                     after = nextStr;
-                    hasNext =
-                        more && !!nextStr && nextStr !== String(cursor || "");
+                    hasNext = more && !!nextStr && nextStr !== String(cursor || "");
                 } else {
                     var pageSize = Number(body.page_size) || users.length || 20;
                     var step = Math.max(1, Math.floor(pageSize / 2));
-                    hasNext =
-                        more &&
-                        users.length > 0 &&
-                        offset + step < maxOffset;
+                    hasNext = more && users.length > 0 && offset + step < maxOffset;
                     offset += step;
                 }
             } else {
-                hasNext =
-                    more && !!nextStr && nextStr !== String(after || "");
+                hasNext = more && !!nextStr && nextStr !== String(after || "");
                 after = hasNext ? nextStr : null;
             }
             page++;
